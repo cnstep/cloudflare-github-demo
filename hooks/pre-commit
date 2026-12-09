@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# pre-commit hook — 提交前检查本地 HEAD 与远端是否一致
+# 通过 GitHub API 读取远端（不依赖被代理阻断的 git push/fetch）
+# 设计：警告模式（不阻断提交），因为需经 API 手动同步，强制阻断会干扰正常工作
+# 此文件由 install.sh 安装到 .git/hooks/pre-commit
+
+if command -v gh >/dev/null 2>&1; then
+  GH="$(command -v gh)"
+elif [ -x "/c/Program Files/GitHub CLI/gh.exe" ]; then
+  GH="/c/Program Files/GitHub CLI/gh.exe"
+else
+  echo "[pre-commit] 找不到 gh，跳过一致性检查" >&2
+  exit 0
+fi
+
+REMOTE_URL="$(git remote get-url origin 2>/dev/null || true)"
+[ -z "$REMOTE_URL" ] && exit 0
+
+REPO="$(printf '%s' "$REMOTE_URL" | sed -E 's#.*github\.com[:/]([^/]+)/([^/]+)#\1/\2#' | sed -E 's#\.git$##')"
+BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || echo main)"
+
+LOCAL_HEAD="$(git rev-parse HEAD 2>/dev/null || true)"
+REMOTE_HEAD="$("$GH" api "repos/$REPO/commits/$BRANCH" --jq '.sha' 2>/dev/null || true)"
+
+# API 不可达时不阻断提交（网络问题不应阻塞本地工作）
+if [ -z "$REMOTE_HEAD" ] || [ "$REMOTE_HEAD" = "null" ]; then
+  echo "[pre-commit] ⚠ 无法读取远端 HEAD（API 不可用），跳过一致性检查" >&2
+  exit 0
+fi
+
+if [ "$LOCAL_HEAD" != "$REMOTE_HEAD" ]; then
+  echo "" >&2
+  echo "[pre-commit] ⚠ 本地与远端不一致（有未同步的提交）" >&2
+  echo "  本地 HEAD: $LOCAL_HEAD" >&2
+  echo "  远端 HEAD: $REMOTE_HEAD" >&2
+  echo "  提交仍会继续，但完成后请运行 ./check-sync.sh 查看差异并同步。" >&2
+  echo "" >&2
+else
+  echo "[pre-commit] ✓ 本地与远端一致（${REMOTE_HEAD:0:8}）"
+fi
+
+exit 0

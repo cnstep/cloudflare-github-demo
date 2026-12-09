@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# post-commit hook — commit 后自动通过 GitHub API 同步到远端
+# 背景：Git HTTPS 传输可能被代理阻断，无法 git push；改用 API 重建提交对象。
+# 调用仓库根目录的 sync-to-remote.py，保证远端 SHA 与本地完全一致。
+# 此文件由 install.sh 安装到 .git/hooks/post-commit
+
+set -uo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+[ -z "$REPO_ROOT" ] && exit 0
+
+if command -v gh >/dev/null 2>&1; then
+  GH="$(command -v gh)"
+elif [ -x "/c/Program Files/GitHub CLI/gh.exe" ]; then
+  GH="/c/Program Files/GitHub CLI/gh.exe"
+else
+  echo "[post-commit] 找不到 gh，跳过自动同步" >&2
+  exit 0
+fi
+
+REMOTE_URL="$(git remote get-url origin 2>/dev/null || true)"
+[ -z "$REMOTE_URL" ] && exit 0
+
+REPO="$(printf '%s' "$REMOTE_URL" | sed -E 's#.*github\.com[:/]([^/]+)/([^/]+)#\1/\2#' | sed -E 's#\.git$##')"
+BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || true)"
+[ -z "$BRANCH" ] && { echo "[post-commit] detached HEAD，跳过同步" >&2; exit 0; }
+
+LOCAL_HEAD="$(git rev-parse HEAD)"
+REMOTE_HEAD="$("$GH" api "repos/$REPO/commits/$BRANCH" --jq '.sha' 2>/dev/null || true)"
+if [ -z "$REMOTE_HEAD" ] || [ "$REMOTE_HEAD" = "null" ]; then
+  echo "[post-commit] ⚠ 无法读取远端 HEAD，跳过同步" >&2
+  exit 0
+fi
+
+if [ "$LOCAL_HEAD" = "$REMOTE_HEAD" ]; then
+  echo "[post-commit] ✓ 已是最新（${LOCAL_HEAD:0:8}）"
+  exit 0
+fi
+
+# 确保是快进（远端是本地祖先），分叉时不自动处理
+if ! git merge-base --is-ancestor "$REMOTE_HEAD" "$LOCAL_HEAD" 2>/dev/null; then
+  echo "[post-commit] ⚠ 本地与远端已分叉，自动同步跳过。请手动处理。" >&2
+  exit 0
+fi
+
+python3 "$REPO_ROOT/sync-to-remote.py" "$LOCAL_HEAD" "$REMOTE_HEAD" "$REPO" "$GH" "$BRANCH"
+RC=$?
+if [ $RC -ne 0 ]; then
+  echo "[post-commit] ⚠ 自动同步失败（exit=$RC），提交已保留，请手动处理。" >&2
+else
+  echo "[post-commit] ✅ 已自动同步到远端"
+fi
+exit 0
